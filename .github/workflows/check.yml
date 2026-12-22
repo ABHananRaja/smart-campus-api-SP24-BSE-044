@@ -1,0 +1,44 @@
+name: check
+on: { push: { branches: [ci-check] } }
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    services:
+      mongo: { image: "mongo:7", ports: ["27017:27017"] }
+    env: { TEST_MONGODB_URI: "mongodb://127.0.0.1:27017", JWT_SECRET: ci-only-secret }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint -- --max-warnings=0
+      - name: seed, start and check behaviour
+        run: |
+          npm run seed
+          npm start > app.log 2>&1 &
+          sleep 5
+          cat > /tmp/e2e.js <<'JS'
+          const B='http://localhost:3000';let bad=0;
+          async function call(m,p,t,b){const r=await fetch(B+p,{method:m,headers:{'Content-Type':'application/json',...(t&&{Authorization:'Bearer '+t})},body:b&&JSON.stringify(b)});const x=await r.text();return{s:r.status,x,j:x?JSON.parse(x):null};}
+          function ok(n,c){console.log((c?'PASS ':'FAIL ')+n);if(!c)bad++;}
+          (async()=>{
+            const login=async(e,p)=>call('POST','/api/auth/login',null,{email:e,password:p});
+            const a=await login('admin@campus.edu','Admin@123'),s=await login('ali@campus.edu','Student@123'),o=await login('sara@campus.edu','Student@123');
+            const A=a.j.token,S=s.j.token,O=o.j.token;
+            ok('no password in login',!a.x.includes('password'));
+            const c=await call('POST','/api/requests',S,{category:'Library',description:'Need a book'});ok('create',c.s===201);const id=c.j.request._id;
+            ok('no token 401',(await call('GET','/api/requests')).s===401);
+            ok('other student view 403',(await call('GET','/api/requests/'+id,O)).s===403);
+            ok('owner view 200',(await call('GET','/api/requests/'+id,S)).s===200);
+            ok('student stats 403',(await call('GET','/api/requests/stats/unresolved-by-category',S)).s===403);
+            ok('skip step 400',(await call('PATCH',`/api/requests/${id}/status`,A,{status:'Resolved'})).s===400);
+            ok('assign 200',(await call('PATCH',`/api/requests/${id}/assign`,A,{assignedTo:'Desk'})).s===200);
+            const st=await call('GET','/api/requests/stats/unresolved-by-category',A);
+            ok('stats open only',st.j.data.reduce((n,d)=>n+d.count,0)===5);
+            const inv=await call('GET','/api/requests/abc',A);ok('invalid id 400, no stack',inv.s===400&&!inv.x.includes('stack'));
+            ok('long description 400',(await call('POST','/api/requests',S,{category:'Library',description:'x'.repeat(1001)})).s===400);
+            process.exit(bad?1:0);
+          })();
+          JS
+          node /tmp/e2e.js; r=$?; cat app.log; exit $r
